@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>Vocho Smart - Dashboard</title>
+<style>
+  :root {
+    --bg: #07080a; --bar: #14161a; --line: #2a2d33;
+    --text: #f2f4f7; --dim: #8a909a;
+    --ok: #00e676; --warn: #ffc107; --danger: #ff1744;
+    box-sizing: border-box;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  html { scroll-padding-top: env(safe-area-inset-top, 0px); }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    background-color: var(--bg);
+    /* fibra de carbono sutil */
+    background-image:
+      linear-gradient(45deg, #101216 25%, transparent 25%, transparent 75%, #101216 75%),
+      linear-gradient(45deg, #101216 25%, transparent 25%, transparent 75%, #101216 75%);
+    background-size: 8px 8px; background-position: 0 0, 4px 4px;
+    color: var(--text);
+    font-family: "Arial Narrow", Arial, Helvetica, sans-serif;
+    display: flex; flex-direction: column; gap: 8px;
+    padding: 8px; overflow: hidden;
+    transition: box-shadow .3s;
+  }
+  body.alerta { box-shadow: inset 0 0 90px rgba(255, 23, 68, .45); }
+  .topbar {
+    display: flex; justify-content: space-between; align-items: center; gap: 12px;
+    padding: 8px 16px; background: var(--bar);
+    border: 1px solid var(--line); border-radius: 12px;
+  }
+  .estado { display: flex; align-items: center; gap: 10px; font-size: 15px; color: var(--dim); }
+  .dot { width: 12px; height: 12px; border-radius: 50%; background: var(--danger); }
+  .dot.on { background: var(--ok); box-shadow: 0 0 10px var(--ok); }
+  button {
+    background: #262a31; color: var(--text); border: 1px solid #444a54;
+    padding: 9px 18px; border-radius: 8px; cursor: pointer;
+    font: bold 15px Arial, sans-serif; min-height: 40px;
+  }
+  button.active { background: var(--ok); color: #000; border-color: var(--ok); }
+  button:focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
+  .grid {
+    flex: 1; min-height: 0;
+    display: grid; gap: 6px;
+    grid-template-columns: repeat(3, 1fr);
+    grid-template-rows: repeat(2, 1fr);
+  }
+  @media (max-aspect-ratio: 1/1) {
+    .grid { grid-template-columns: repeat(2, 1fr); grid-template-rows: repeat(3, 1fr); }
+  }
+  .cell { min-width: 0; min-height: 0; display: grid; place-items: center; }
+  canvas { display: block; }
+  @media (prefers-reduced-motion: reduce) { body { transition: none; } }
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="estado"><span class="dot" id="dot"></span><span id="statusTxt">Sin conexión</span></div>
+  <button id="btnSim" aria-pressed="false">Simulación: apagada</button>
+</div>
+
+<div class="grid" id="grid"></div>
+
+<script>
+// ---- Configuración de relojes ----
+// Valores orientativos para un VW Escarabajo 1300 original (refrigerado por aire, 12 V).
+// zones = [desde, hasta, estado]. Ajustalos con tus mediciones reales.
+const CONFIG = [
+  { id: 'rpm', label: 'RPM', unit: 'rpm', min: 0, max: 6000, dec: 0, step: 1000,
+    zones: [[0,4200,'ok'],[4200,5000,'warn'],[5000,6000,'danger']] },
+  { id: 'culata', label: 'TEMP. CULATA', unit: '°C', min: 0, max: 300, dec: 0, step: 50,
+    zones: [[0,200,'ok'],[200,230,'warn'],[230,300,'danger']] },
+  { id: 'aceite', label: 'TEMP. ACEITE', unit: '°C', min: 0, max: 150, dec: 0, step: 30,
+    zones: [[0,110,'ok'],[110,125,'warn'],[125,150,'danger']] },
+  { id: 'presion', label: 'PRESIÓN ACEITE', unit: 'bar', min: 0, max: 6, dec: 1, step: 1,
+    zones: [[0,0.5,'danger'],[0.5,1.0,'warn'],[1.0,4.0,'ok'],[4.0,5.0,'warn'],[5.0,6.0,'danger']] },
+  { id: 'voltaje', label: 'VOLTAJE', unit: 'V', min: 10, max: 16, dec: 1, step: 1,
+    zones: [[10,11.5,'danger'],[11.5,12.4,'warn'],[12.4,14.8,'ok'],[14.8,15.5,'warn'],[15.5,16,'danger']] },
+  { id: 'nivel', label: 'COMBUSTIBLE', unit: '%', min: 0, max: 100, dec: 0, step: 25,
+    ticks: ['E', '1/4', '1/2', '3/4', 'F'],
+    zones: [[0,10,'danger'],[10,25,'warn'],[25,100,'ok']] }
+];
+
+const COLOR = { ok: '#00e676', warn: '#ffc107', danger: '#ff1744' };
+const LED = '#ff3a1a', LED_OFF = '#2b0d08';
+const A0 = Math.PI * 0.75, A1 = Math.PI * 2.25, SPAN = A1 - A0;
+
+function zona(c, v) {
+  for (const [a, b, n] of c.zones) if (v >= a && v < b) return n;
+  return c.zones[v < c.min ? 0 : c.zones.length - 1][2];
+}
+
+// ---- Creación de celdas ----
+const grid = document.getElementById('grid');
+// Orden en pantalla (fila de arriba, fila de abajo). Cambiá los ids para reacomodar.
+const ORDEN = ['rpm', 'nivel', 'voltaje', 'culata', 'aceite', 'presion'];
+const gauges = ORDEN.map(id => CONFIG.find(c => c.id === id)).map(cfg => {
+  const cell = document.createElement('div'); cell.className = 'cell';
+  const canvas = document.createElement('canvas');
+  cell.appendChild(canvas); grid.appendChild(cell);
+  const g = { cfg, canvas, ctx: canvas.getContext('2d'), value: cfg.min, target: cfg.min, size: 0 };
+  new ResizeObserver(() => {
+    const s = Math.floor(Math.min(cell.clientWidth, cell.clientHeight));
+    const dpr = window.devicePixelRatio || 1;
+    g.size = s * dpr; canvas.width = g.size; canvas.height = g.size;
+    canvas.style.width = s + 'px'; canvas.style.height = s + 'px';
+    g.dirty = true;
+  }).observe(cell);
+  return g;
+});
+
+// ---- Dígitos de 7 segmentos ----
+const SEG = { '0':'abcdef','1':'bc','2':'abdeg','3':'abcdg','4':'bcfg','5':'acdfg','6':'acdefg','7':'abc','8':'abcdefg','9':'abcdfg','-':'g' };
+const LINES = { a:[0,0,1,0], b:[1,0,1,.5], c:[1,.5,1,1], d:[0,1,1,1], e:[0,.5,0,1], f:[0,0,0,.5], g:[0,.5,1,.5] };
+function digito(ctx, x, y, w, h, ch) {
+  ctx.lineCap = 'round'; ctx.lineWidth = 5;
+  const on = SEG[ch] || '';
+  for (const k in LINES) {
+    const [x1, y1, x2, y2] = LINES[k];
+    const lit = on.includes(k);
+    ctx.strokeStyle = lit ? LED : LED_OFF;
+    ctx.shadowColor = LED; ctx.shadowBlur = lit ? 10 : 0;
+    const px1 = x + x1 * w, py1 = y + y1 * h, px2 = x + x2 * w, py2 = y + y2 * h;
+    const L = Math.hypot(px2 - px1, py2 - py1), ux = (px2 - px1) / L * 3, uy = (py2 - py1) / L * 3;
+    ctx.beginPath();
+    ctx.moveTo(px1 + ux, py1 + uy);
+    ctx.lineTo(px2 - ux, py2 - uy);
+    ctx.stroke();
+  }
+  ctx.shadowBlur = 0;
+}
+
+// ---- Dibujo de un reloj (coordenadas normalizadas a 400 x 400) ----
+function dibujar(g) {
+  const { ctx, cfg } = g, S = g.size; if (!S) return;
+  ctx.setTransform(S / 400, 0, 0, S / 400, 0, 0);
+  ctx.clearRect(0, 0, 400, 400);
+  const cx = 200, cy = 200, v = g.value, z = zona(cfg, v);
+  const ang = x => A0 + (Math.min(Math.max(x, cfg.min), cfg.max) - cfg.min) / (cfg.max - cfg.min) * SPAN;
+
+  // Bisel metálico
+  let gr = ctx.createLinearGradient(0, 0, 400, 400);
+  gr.addColorStop(0, '#6b6f77'); gr.addColorStop(.5, '#2c2f35'); gr.addColorStop(1, '#5a5e66');
+  ctx.beginPath(); ctx.arc(cx, cy, 196, 0, 7); ctx.fillStyle = gr; ctx.fill();
+  ctx.beginPath(); ctx.arc(cx, cy, 178, 0, 7); ctx.fillStyle = '#1b1d21'; ctx.fill();
+  ctx.beginPath(); ctx.arc(cx, cy, 166, 0, 7); ctx.fillStyle = '#000'; ctx.fill();
+
+  // Pista tenue y arco de progreso (color según zona)
+  ctx.lineCap = 'round'; ctx.lineWidth = 14;
+  ctx.lineCap = 'butt'; ctx.globalAlpha = .22;
+  cfg.zones.forEach(([a, b, n]) => { ctx.beginPath(); ctx.arc(cx, cy, 148, ang(a), ang(b)); ctx.strokeStyle = COLOR[n]; ctx.stroke(); });
+  ctx.globalAlpha = 1; ctx.lineCap = 'round';
+  if (v > cfg.min) {
+    ctx.beginPath(); ctx.arc(cx, cy, 148, A0, ang(v));
+    ctx.strokeStyle = COLOR[z]; ctx.shadowColor = COLOR[z]; ctx.shadowBlur = 14; ctx.stroke(); ctx.shadowBlur = 0;
+  }
+
+  // Escala: 20 marcas menores, números en las mayores
+  const n = (cfg.max - cfg.min) / cfg.step;
+  ctx.lineCap = 'butt'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  for (let i = 0; i <= n * 4; i++) {
+    const major = i % 4 === 0, a = A0 + i / (n * 4) * SPAN;
+    const r1 = 128, r2 = major ? 112 : 120;
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(a) * r1, cy + Math.sin(a) * r1);
+    ctx.lineTo(cx + Math.cos(a) * r2, cy + Math.sin(a) * r2);
+    ctx.lineWidth = major ? 3 : 1.5; ctx.strokeStyle = '#fff'; ctx.stroke();
+    if (major) {
+      const val = cfg.min + i / 4 * cfg.step;
+      ctx.font = 'bold 17px Arial'; ctx.fillStyle = '#fff';
+      ctx.fillText(cfg.ticks ? cfg.ticks[i / 4] : (cfg.dec && val % 1 ? val.toFixed(1) : Math.round(val)), cx + Math.cos(a) * 96, cy + Math.sin(a) * 96);
+    }
+  }
+
+  // LED de estado
+  ctx.beginPath(); ctx.arc(cx, cy - 58, 7, 0, 7);
+  ctx.fillStyle = COLOR[z]; ctx.shadowColor = COLOR[z]; ctx.shadowBlur = 14; ctx.fill(); ctx.shadowBlur = 0;
+
+  // Pantalla digital
+  ctx.fillStyle = '#0a0a0c'; ctx.strokeStyle = '#1f2126'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.roundRect(cx - 74, cy - 38, 148, 80, 6); ctx.fill(); ctx.stroke();
+
+  const slots = cfg.max.toFixed(cfg.dec).replace('.', '').length;
+  const txt = v.toFixed(cfg.dec).replace('.', '').padStart(slots, ' ');
+  const dw = 24, dh = 46, gap = 12;
+  const total = slots * dw + (slots - 1) * gap;
+  ctx.save();
+  ctx.translate(cx + 62 - total, cy - 20); ctx.transform(1, 0, -0.1, 1, 0, 0);
+  for (let i = 0; i < slots; i++) digito(ctx, i * (dw + gap) + 4, 3, dw - 8, dh - 6, txt[i]);
+  if (cfg.dec) {
+    const px = (slots - 1) * (dw + gap) - gap / 2 + 2;
+    ctx.beginPath(); ctx.arc(px, dh - 2, 3, 0, 7); ctx.fillStyle = LED; ctx.shadowColor = LED; ctx.shadowBlur = 8; ctx.fill(); ctx.shadowBlur = 0;
+  }
+  ctx.restore();
+
+  // Etiqueta y unidad: debajo de la escala, sin tapar los números
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.lineJoin = 'round';
+  let fs = 24; ctx.font = 'bold ' + fs + 'px "Arial Narrow", Arial';
+  const mw = ctx.measureText(cfg.label).width;
+  if (mw > 150) { fs = Math.floor(fs * 150 / mw); ctx.font = 'bold ' + fs + 'px "Arial Narrow", Arial'; }
+  ctx.lineWidth = 4; ctx.strokeStyle = '#000'; ctx.strokeText(cfg.label, cx, cy + 106);
+  ctx.fillStyle = '#fff'; ctx.fillText(cfg.label, cx, cy + 106);
+  ctx.font = '15px Arial'; ctx.fillStyle = '#aab0ba'; ctx.fillText(cfg.unit, cx, cy + 132);
+}
+
+// ---- Animación suave hacia el valor objetivo ----
+function loop() {
+  gauges.forEach(g => {
+    const d = g.target - g.value;
+    if (Math.abs(d) > (g.cfg.max - g.cfg.min) / 5000) { g.value += d * 0.15; g.dirty = true; }
+    else if (g.value !== g.target) { g.value = g.target; g.dirty = true; }
+    if (g.dirty) { dibujar(g); g.dirty = false; }
+  });
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+// ---- API pública: llamá esto con tus datos reales (ej. desde Bluetooth/WebSocket) ----
+function actualizarInterfaz(datos) {
+  let alerta = false;
+  gauges.forEach(g => {
+    if (typeof datos[g.cfg.id] !== 'number') return;
+    g.target = datos[g.cfg.id];
+    if (zona(g.cfg, g.target) === 'danger') alerta = true;
+  });
+  document.body.classList.toggle('alerta', alerta);
+}
+window.actualizarInterfaz = actualizarInterfaz;
+
+// ---- Simulación (valores que varían de forma continua) ----
+let timer = null, t0 = 0;
+const btn = document.getElementById('btnSim');
+btn.addEventListener('click', () => {
+  const on = !timer;
+  btn.textContent = 'Simulación: ' + (on ? 'encendida' : 'apagada');
+  btn.classList.toggle('active', on); btn.setAttribute('aria-pressed', on);
+  document.getElementById('dot').classList.toggle('on', on);
+  document.getElementById('statusTxt').textContent = on ? 'Conectado (simulación)' : 'Sin conexión';
+  if (on) {
+    t0 = performance.now();
+    timer = setInterval(() => {
+      const t = (performance.now() - t0) / 1000, w = (f, p) => Math.sin(t * f + p);
+      actualizarInterfaz({
+        rpm:     2800 + 2400 * w(.35, 0),
+        culata:  160 + 80 * w(.20, 1),
+        aceite:  90 + 38 * w(.25, 2),
+        presion: 2.6 + 2.8 * w(.30, 3),
+        voltaje: 13.2 + 2.2 * w(.22, 4),
+        nivel:   50 + 48 * w(.12, 5)
+      });
+    }, 100);
+  } else { clearInterval(timer); timer = null; document.body.classList.remove('alerta'); }
+});
+</script>
+</body>
+</html>
