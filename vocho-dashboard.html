@@ -44,7 +44,8 @@
     padding: 9px 18px; border-radius: 8px; cursor: pointer;
     font: bold 15px Arial, sans-serif; min-height: 40px;
   }
-  button.active { background: var(--ok); color: #000; border-color: var(--ok); }
+  .botones { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+  button.active { background: var(--ok); color: black; border-color: var(--ok); }
   button:focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
   .grid {
     flex: 1; min-height: 0;
@@ -55,7 +56,11 @@
   @media (max-aspect-ratio: 1/1) {
     .grid { grid-template-columns: repeat(2, 1fr); grid-template-rows: repeat(3, 1fr); }
   }
-  .cell { min-width: 0; min-height: 0; display: grid; place-items: center; }
+  .cell { min-width: 0; min-height: 0; display: grid; place-items: center; cursor: pointer; }
+  .cell:focus-visible { outline: 3px solid #fff; border-radius: 12px; }
+  /* Modo foco: un reloj grande arriba y los otros 5 pequeños abajo */
+  .grid.foco { grid-template-columns: repeat(5, 1fr); grid-template-rows: 4fr 1fr; }
+  .grid.foco .cell.grande { grid-column: 1 / -1; grid-row: 1; }
   canvas { display: block; }
   @media (prefers-reduced-motion: reduce) { body { transition: none; } }
 </style>
@@ -64,7 +69,11 @@
 
 <div class="topbar">
   <div class="estado"><span class="dot" id="dot"></span><span id="statusTxt">Sin conexión</span></div>
-  <button id="btnSim" aria-pressed="false">Simulación: apagada</button>
+  <div class="botones">
+    <button id="btnAuto" class="active" aria-pressed="true">Automático</button>
+    <button id="btnManual" aria-pressed="false">Manual</button>
+    <button id="btnSim" aria-pressed="false">Simulación: apagada</button>
+  </div>
 </div>
 
 <div class="grid" id="grid"></div>
@@ -106,6 +115,16 @@ const gauges = ORDEN.map(id => CONFIG.find(c => c.id === id)).map(cfg => {
   const cell = document.createElement('div'); cell.className = 'cell';
   const canvas = document.createElement('canvas');
   cell.appendChild(canvas); grid.appendChild(cell);
+  // Clic (o Enter) agranda este reloj; otro clic vuelve a la vista normal
+  cell.tabIndex = 0; cell.setAttribute('role', 'button'); cell.dataset.id = cfg.id;
+  const alternar = () => {
+    const activas = modo === 'auto' ? peligros() : [];
+    if (activas.length) { activas.forEach(id => silenciadas.add(id)); evaluarAlertas(); return; } // un toque descarta la alerta
+    manualId = manualId === cfg.id ? null : cfg.id;
+    mostrar(manualId);
+  };
+  cell.addEventListener('click', alternar);
+  cell.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); alternar(); } });
   const g = { cfg, canvas, ctx: canvas.getContext('2d'), value: cfg.min, target: cfg.min, size: 0 };
   new ResizeObserver(() => {
     const s = Math.floor(Math.min(cell.clientWidth, cell.clientHeight));
@@ -207,7 +226,9 @@ function dibujar(g) {
   const mw = ctx.measureText(cfg.label).width;
   if (mw > 150) { fs = Math.floor(fs * 150 / mw); ctx.font = 'bold ' + fs + 'px "Arial Narrow", Arial'; }
   ctx.lineWidth = 4; ctx.strokeStyle = '#000'; ctx.strokeText(cfg.label, cx, cy + 106);
-  ctx.fillStyle = '#fff'; ctx.fillText(cfg.label, cx, cy + 106);
+  // El nombre parpadea: amarillo en advertencia, rojo en peligro
+  const parpadeo = g.dato && z !== 'ok' && Math.floor(performance.now() / 450) % 2 === 0;
+  ctx.fillStyle = parpadeo ? COLOR[z] : '#fff'; ctx.fillText(cfg.label, cx, cy + 106);
   ctx.font = '15px Arial'; ctx.fillStyle = '#aab0ba'; ctx.fillText(cfg.unit, cx, cy + 132);
 }
 
@@ -217,21 +238,69 @@ function loop() {
     const d = g.target - g.value;
     if (Math.abs(d) > (g.cfg.max - g.cfg.min) / 5000) { g.value += d * 0.15; g.dirty = true; }
     else if (g.value !== g.target) { g.value = g.target; g.dirty = true; }
+    if (g.dato && zona(g.cfg, g.value) !== 'ok') {
+      const fase = Math.floor(performance.now() / 450) % 2;
+      if (fase !== g.fase) { g.fase = fase; g.dirty = true; }
+    }
     if (g.dirty) { dibujar(g); g.dirty = false; }
   });
   requestAnimationFrame(loop);
 }
 requestAnimationFrame(loop);
 
+// ---- Alertas: el reloj en rojo se maximiza; si hay varios, rotan cada 4 s ----
+let modo = 'auto'; // 'auto': las alertas maximizan el reloj | 'manual': solo cambia lo que tocás
+let manualId = null, rotActual = null, rotTimer = null, prevLista = [];
+let silenciadas = new Set();
+function mostrar(id) {
+  grid.querySelectorAll('.cell').forEach(c => c.classList.toggle('grande', c.dataset.id === id));
+  grid.classList.toggle('foco', !!id);
+}
+function peligros() {
+  return gauges.filter(g => g.dato && zona(g.cfg, g.target) === 'danger' && !silenciadas.has(g.cfg.id)).map(g => g.cfg.id);
+}
+function rotar() {
+  const l = peligros(); if (l.length < 2) return;
+  rotActual = l[(l.indexOf(rotActual) + 1) % l.length]; mostrar(rotActual);
+}
+function evaluarAlertas() {
+  if (modo !== 'auto') return;
+  gauges.forEach(g => { if (zona(g.cfg, g.target) !== 'danger') silenciadas.delete(g.cfg.id); });
+  const lista = peligros();
+  if (!lista.length) {
+    clearInterval(rotTimer); rotTimer = null; rotActual = null; prevLista = []; mostrar(manualId); return;
+  }
+  const nuevo = lista.find(id => !prevLista.includes(id));
+  if (nuevo) { rotActual = nuevo; mostrar(nuevo); }          // llega otro rojo: se muestra de inmediato
+  else if (!lista.includes(rotActual)) { rotActual = lista[0]; mostrar(rotActual); }
+  prevLista = lista;
+  if (lista.length > 1 && !rotTimer) rotTimer = setInterval(rotar, 4000);
+  if (lista.length < 2 && rotTimer) { clearInterval(rotTimer); rotTimer = null; }
+}
+
+// ---- Botones Automático / Manual ----
+function setModo(m) {
+  modo = m;
+  clearInterval(rotTimer); rotTimer = null; rotActual = null; prevLista = []; silenciadas.clear();
+  ['Auto', 'Manual'].forEach(n => {
+    const b = document.getElementById('btn' + n), on = (n === 'Auto') === (m === 'auto');
+    b.classList.toggle('active', on); b.setAttribute('aria-pressed', on);
+  });
+  if (m === 'auto') evaluarAlertas(); else mostrar(manualId);
+}
+document.getElementById('btnAuto').addEventListener('click', () => setModo('auto'));
+document.getElementById('btnManual').addEventListener('click', () => setModo('manual'));
+
 // ---- API pública: llamá esto con tus datos reales (ej. desde Bluetooth/WebSocket) ----
 function actualizarInterfaz(datos) {
   let alerta = false;
   gauges.forEach(g => {
     if (typeof datos[g.cfg.id] !== 'number') return;
-    g.target = datos[g.cfg.id];
+    g.target = datos[g.cfg.id]; g.dato = true;
     if (zona(g.cfg, g.target) === 'danger') alerta = true;
   });
   document.body.classList.toggle('alerta', alerta);
+  evaluarAlertas();
 }
 window.actualizarInterfaz = actualizarInterfaz;
 
@@ -257,7 +326,11 @@ btn.addEventListener('click', () => {
         nivel:   50 + 48 * w(.12, 5)
       });
     }, 100);
-  } else { clearInterval(timer); timer = null; document.body.classList.remove('alerta'); }
+  } else {
+    clearInterval(timer); timer = null; document.body.classList.remove('alerta');
+    clearInterval(rotTimer); rotTimer = null; rotActual = null; prevLista = []; silenciadas.clear();
+    gauges.forEach(g => { g.dato = false; }); mostrar(manualId);
+  }
 });
 </script>
 </body>
